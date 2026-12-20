@@ -216,6 +216,8 @@ protected:
         // Without this the pointer is wiggled after a release, which would
         // add requests the tests are not about.
         setenv("CUTEFISH_PORTAL_NUDGE", "0", 1);
+        // The tests that are not about KRdp send plain evdev keycodes.
+        setenv("CUTEFISH_PORTAL_KRDP_KEYS", "0", 1);
         startPortal();
         remote = std::make_unique<RemoteDesktopPortal>(portalBus.get(), screenCast.get());
         ASSERT_TRUE(remote->publish());
@@ -299,6 +301,7 @@ protected:
 
     EnvGuard m_display {"WAYLAND_DISPLAY"};
     EnvGuard m_nudge {"CUTEFISH_PORTAL_NUDGE"};
+    EnvGuard m_keys {"CUTEFISH_PORTAL_KRDP_KEYS"};
     std::unique_ptr<FakeCompositor> compositor;
     std::unique_ptr<RemoteDesktopPortal> remote;
     std::vector<std::string> closed;
@@ -432,6 +435,62 @@ TEST_F(RemoteDesktopTest, ASessionNeedsDistinctPathsAndValidOptions)
     EXPECT_EQ(result(create("twice")).first, 2u);
     EXPECT_EQ(result(select("twice", {{"persist_mode", Variant(uint32_t(9))}})).first, 2u);
     EXPECT_EQ(result(select("unknown", {})).first, 2u);
+}
+
+// KRdp 6.3.5's keyboard: codes 8 below evdev, a state of 0 for presses as well
+// as releases, and a release of the modifiers when the session closes.
+class KrdpKeysTest : public RemoteDesktopTest
+{
+protected:
+    void SetUp() override
+    {
+        RemoteDesktopTest::SetUp();
+        unsetenv("CUTEFISH_PORTAL_KRDP_KEYS");
+    }
+
+    // The first 1.5 s after the grant are the release-everything KRdp sends
+    // when a session starts.
+    void openAndSettle(const std::string &name)
+    {
+        startCompositor();
+        ASSERT_EQ(open(name).first, 0u);
+        notify(name, "NotifyKeyboardKeycode", int32_t(22), uint32_t(0));
+        runFor(50ms);
+        EXPECT_TRUE(compositor->requests().empty());
+        runFor(1500ms);
+    }
+};
+
+TEST_F(KrdpKeysTest, KeycodesGetTheEvdevOffsetAndStatesAreWorkedOut)
+{
+    openAndSettle("keys");
+    // The same state of 0 presses a key that is up and releases one that is down.
+    notify("keys", "NotifyKeyboardKeycode", int32_t(22), uint32_t(0));
+    notify("keys", "NotifyKeyboardKeycode", int32_t(22), uint32_t(0));
+    // Esc is sent as -7, below zero.
+    notify("keys", "NotifyKeyboardKeycode", int32_t(-7), uint32_t(0));
+    notify("keys", "NotifyKeyboardKeycode", int32_t(-7), uint32_t(0));
+    // A client that does say it is a press is believed.
+    notify("keys", "NotifyKeyboardKeycode", int32_t(22), uint32_t(1));
+    EXPECT_EQ(received(5), (std::vector<std::string> {"key 30 1", "key 30 0", "key 1 1", "key 1 0", "key 30 1"}));
+}
+
+TEST_F(KrdpKeysTest, TheReleaseOfTheModifiersAtTheEndIsDropped)
+{
+    openAndSettle("teardown");
+    for (int32_t code : {29, 97, 42, 54, 56, 100, 125, 126})
+        notify("teardown", "NotifyKeyboardKeycode", code, uint32_t(0));
+    runFor(150ms);
+    EXPECT_TRUE(compositor->requests().empty());
+}
+
+TEST_F(KrdpKeysTest, TypingThatStartsLikeTheTeardownIsDelivered)
+{
+    openAndSettle("typing");
+    // Ctrl, then something else: what was held back is real typing.
+    notify("typing", "NotifyKeyboardKeycode", int32_t(29), uint32_t(0));
+    notify("typing", "NotifyKeyboardKeycode", int32_t(22), uint32_t(0));
+    EXPECT_EQ(received(2), (std::vector<std::string> {"key 37 1", "key 30 1"}));
 }
 
 } // namespace

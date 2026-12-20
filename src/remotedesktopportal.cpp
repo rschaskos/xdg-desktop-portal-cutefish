@@ -5,7 +5,9 @@
 #include "computercontrol.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
+#include <set>
 #include <vector>
 #include "options.h"
 #include "requestobject.h"
@@ -44,6 +46,23 @@ int takeClicks(double &pending)
 
 } // namespace
 
+// The portal frontend is the caller the backend sees, so the client cannot be
+// told apart; KRdp is the one that reaches here. CUTEFISH_PORTAL_KRDP_KEYS=0
+// passes keycodes through as they come, for a client that sends evdev ones.
+static bool krdpKeyQuirk()
+{
+    const char *value = std::getenv("CUTEFISH_PORTAL_KRDP_KEYS");
+    return !value || std::string(value) != "0";
+}
+
+// KRdp's PortalSession destructor releases the modifiers with raw evdev codes
+// (not the evdev-8 it uses for typing), one call each and in this order, just
+// before it closes the session. With the +8 below they would arrive as K, Left,
+// M, F4 (which opens Applications), F6, Down and two more. The batch is
+// recognised by its whole sequence and dropped.
+static constexpr int32_t teardownKeys[] = {29, 97, 42, 54, 56, 100, 125, 126};
+static constexpr size_t teardownKeyCount = sizeof(teardownKeys) / sizeof(teardownKeys[0]);
+
 struct RemoteDesktopPortal::Session {
     std::string path;
     std::string sender;
@@ -52,6 +71,15 @@ struct RemoteDesktopPortal::Session {
     std::string agentName;
     uint32_t devices = deviceKeyboard | devicePointer;
     bool answered = false;
+    // KRdp 6.3.5 sends keycodes 8 below evdev and a state of 0 for presses as
+    // well as releases (the Microsoft client does not mark a press), so for it
+    // the presses are told apart by which keys are already down.
+    std::chrono::steady_clock::time_point grantedAt;
+    std::set<uint32_t> keysDown;
+    // Keycodes held back while they may be the start of the release-all that
+    // KRdp sends when it closes the session (see teardownKeys).
+    std::vector<int32_t> heldKeys;
+    base::Timer heldKeysTimer;
     std::unique_ptr<RemoteControl> control;
     std::map<uint32_t, StreamGeometry> geometries;
     double pendingHorizontal = 0;
@@ -173,18 +201,67 @@ RemoteDesktopPortal::RemoteDesktopPortal(base::dbus::Connection *bus, ScreenCast
                            call.reply();
                        },
                        {{"sessionHandle", "options", "axis", "steps"}, {}});
+    // Sends one key to the compositor, with KRdp's keycode and state quirks undone.
+    auto deliverKey = [](Session *found, int32_t keycode, uint32_t state) {
+        // KRdp sends Esc and 1-7 as zero or below, the 8 short.
+        if (!found->control || !(found->devices & deviceKeyboard) || !(krdpKeyQuirk() ? keycode + 8 > 0 : keycode > 0))
+            return;
+        uint32_t code = uint32_t(keycode);
+        bool pressed = state != 0;
+        if (krdpKeyQuirk()) {
+            // The release-everything it sends when a session starts.
+            if (std::chrono::steady_clock::now() - found->grantedAt < std::chrono::milliseconds(1500))
+                return;
+            code += 8;
+            if (pressed || !found->keysDown.erase(code)) {
+                found->keysDown.insert(code);
+                pressed = true;
+            }
+        }
+        found->control->key(code, pressed);
+        if (!pressed)
+            found->control->nudge();
+    };
     m_object.addMethod("NotifyKeyboardKeycode", "oa{sv}iu", "",
-                       [this](MethodCall &call) {
+                       [this, deliverKey](MethodCall &call) {
                            ObjectPath handle;
                            VariantMap options;
                            int32_t keycode = 0;
                            uint32_t state = 0;
                            call.read(handle, options, keycode, state);
                            Session *found = session(call, handle.path);
-                           if (found && (found->devices & deviceKeyboard) && keycode > 0) {
-                               found->control->key(uint32_t(keycode), state != 0);
-                               if (state == 0)
-                                   found->control->nudge();
+                           if (found && found->control) {
+                               auto flushHeld = [found, deliverKey] {
+                                   found->heldKeysTimer.stop();
+                                   std::vector<int32_t> held;
+                                   held.swap(found->heldKeys);
+                                   for (int32_t key : held)
+                                       deliverKey(found, key, 0);
+                               };
+                               if (krdpKeyQuirk() && state == 0
+                                   && keycode == teardownKeys[found->heldKeys.size()]) {
+                                   found->heldKeys.push_back(keycode);
+                                   if (found->heldKeys.size() == teardownKeyCount) {
+                                       found->heldKeys.clear();
+                                       found->heldKeysTimer.stop();
+                                   } else {
+                                       found->heldKeysTimer.setSingleShot(true);
+                                       found->heldKeysTimer.onTimeout = flushHeld;
+                                       found->heldKeysTimer.start(std::chrono::milliseconds(25));
+                                   }
+                                   call.reply();
+                                   return;
+                               }
+                               // Not the next of the sequence: what was held was real typing.
+                               flushHeld();
+                               if (krdpKeyQuirk() && state == 0 && keycode == teardownKeys[0]) {
+                                   found->heldKeys.push_back(keycode);
+                                   found->heldKeysTimer.setSingleShot(true);
+                                   found->heldKeysTimer.onTimeout = flushHeld;
+                                   found->heldKeysTimer.start(std::chrono::milliseconds(25));
+                               } else {
+                                   deliverKey(found, keycode, state);
+                               }
                            }
                            call.reply();
                        },
@@ -329,6 +406,7 @@ void RemoteDesktopPortal::askForControl(const std::string &path,
         return;
     }
     found->control->onGranted = [found, proceed]() mutable {
+        found->grantedAt = std::chrono::steady_clock::now();
         if (std::exchange(found->answered, true))
             return;
         proceed(0, VariantMap{{"devices", Variant(found->devices)}});
